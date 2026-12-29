@@ -71,19 +71,29 @@ struct DashboardPopoverView: View {
     }
 
     private var metricsGrid: some View {
-        HStack(spacing: 10) {
+        let cpuVal = store.system.cpu.totalPct
+        let cpuValueColor: Color = cpuVal >= 80 ? .red : (cpuVal >= 60 ? .orange : .primary)
+        let cpuChartColor: Color = cpuVal >= 80 ? .red : (cpuVal >= 60 ? .orange : Color(red: 0.35, green: 0.72, blue: 1.0))
+
+        let memVal = store.system.memory.usedPct
+        let memValueColor: Color = memVal >= 92 ? .red : (memVal >= 85 ? .orange : .primary)
+        let memChartColor: Color = memVal >= 92 ? .red : (memVal >= 85 ? .orange : .teal)
+
+        return HStack(spacing: 10) {
             metricCard(
                 title: "CPU",
-                value: String(format: "%.0f%%", store.system.cpu.totalPct),
+                value: String(format: "%.0f%%", cpuVal),
                 detail: String(format: "用户 %.0f%% · 系统 %.0f%%", store.system.cpu.userPct, store.system.cpu.systemPct),
-                color: store.system.cpu.totalPct >= 80 ? .red : (store.system.cpu.totalPct >= 60 ? .orange : .blue),
+                valueColor: cpuValueColor,
+                chartColor: cpuChartColor,
                 samples: store.cpuHistory
             )
             metricCard(
                 title: "内存 · \(store.system.memory.pressure.label)",
-                value: String(format: "%.0f%%", store.system.memory.usedPct),
+                value: String(format: "%.0f%%", memVal),
                 detail: "压缩 \(PulseFormat.bytes(store.system.memory.compressedBytes)) · 联动 \(PulseFormat.bytes(store.system.memory.wiredBytes))",
-                color: store.system.memory.usedPct >= 85 ? .orange : .teal,
+                valueColor: memValueColor,
+                chartColor: memChartColor,
                 samples: store.memoryHistory
             )
         }
@@ -93,7 +103,8 @@ struct DashboardPopoverView: View {
         title: String,
         value: String,
         detail: String,
-        color: Color,
+        valueColor: Color,
+        chartColor: Color,
         samples: [Double]
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -104,9 +115,9 @@ struct DashboardPopoverView: View {
                 Spacer()
                 Text(value)
                     .font(.system(size: 18, weight: .bold).monospacedDigit())
-                    .foregroundStyle(color)
+                    .foregroundStyle(valueColor)
             }
-            SparklineView(samples: samples, color: color)
+            SparklineView(samples: samples, color: chartColor)
                 .frame(height: 28)
             Text(detail)
                 .font(.system(size: 9.5).monospacedDigit())
