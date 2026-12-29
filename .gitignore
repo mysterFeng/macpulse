@@ -1,0 +1,4 @@
+bin/
+.build/
+*.app/
+.DS_Store
