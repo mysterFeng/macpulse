@@ -21,7 +21,9 @@ struct DashboardPopoverView: View {
         }
         .padding(14)
         .frame(width: 384)
-        .onAppear { store.setPopoverOpen(true) }
+        .background(PopoverWindowObserver { visible in
+            store.setPopoverOpen(visible)
+        })
         .onDisappear { store.setPopoverOpen(false) }
     }
 
@@ -219,6 +221,142 @@ struct SparklineView: View {
         return samples.enumerated().map { idx, val in
             let clamped = min(max(val, 0), 100) / 100.0
             return CGPoint(x: CGFloat(idx) * stepX, y: height - padY - CGFloat(clamped) * usableH)
+        }
+    }
+}
+
+private struct PopoverWindowObserver: NSViewRepresentable {
+    let onVisibilityChange: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onVisibilityChange: onVisibilityChange)
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        context.coordinator.onVisibilityChange = onVisibilityChange
+        context.coordinator.attach(to: nsView.window)
+    }
+
+    static func dismantleNSView(_ nsView: ObserverView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class ObserverView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.attach(to: window)
+        }
+    }
+
+    final class Coordinator {
+        var onVisibilityChange: (Bool) -> Void
+        private weak var observedWindow: NSWindow?
+        private var windowTokens: [NSObjectProtocol] = []
+        private var appToken: NSObjectProtocol?
+        private var lastReported: Bool?
+
+        init(onVisibilityChange: @escaping (Bool) -> Void) {
+            self.onVisibilityChange = onVisibilityChange
+        }
+
+        deinit {
+            detach()
+        }
+
+        func attach(to window: NSWindow?) {
+            if observedWindow === window {
+                sync()
+                return
+            }
+            detach()
+            guard let window else {
+                report(false)
+                return
+            }
+            observedWindow = window
+            let nc = NotificationCenter.default
+
+            windowTokens.append(nc.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.sync()
+            })
+
+            windowTokens.append(nc.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.sync()
+            })
+
+            windowTokens.append(nc.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.sync()
+                }
+            })
+
+            windowTokens.append(nc.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.report(false)
+            })
+
+            appToken = nc.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.sync()
+                }
+            }
+
+            sync()
+        }
+
+        func detach() {
+            let nc = NotificationCenter.default
+            for token in windowTokens {
+                nc.removeObserver(token)
+            }
+            windowTokens.removeAll()
+            if let appToken {
+                nc.removeObserver(appToken)
+                self.appToken = nil
+            }
+            observedWindow = nil
+        }
+
+        private func sync() {
+            guard let window = observedWindow else {
+                report(false)
+                return
+            }
+            let visible = window.isVisible && window.occlusionState.contains(.visible)
+            report(visible)
+        }
+
+        private func report(_ visible: Bool) {
+            guard lastReported != visible else { return }
+            lastReported = visible
+            onVisibilityChange(visible)
         }
     }
 }

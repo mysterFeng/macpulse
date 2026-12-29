@@ -58,9 +58,19 @@ extern CFTypeRef IOHIDServiceClientCopyProperty(MPHIDServiceClientRef service, C
 extern MPHIDEventRef IOHIDServiceClientCopyEvent(MPHIDServiceClientRef service, int64_t type, int32_t options, int64_t timeout);
 extern double IOHIDEventGetFloatValue(MPHIDEventRef event, int32_t field);
 
+#define MP_MAX_HID_CPU_SERVICES 32
+#define MP_MAX_HID_BAT_SERVICES 8
+
 static pthread_mutex_t g_smc_lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t g_smc_conn = IO_OBJECT_NULL;
 static int g_smc_attempted = 0;
+
+static MPHIDEventSystemClientRef g_hid_client = NULL;
+static MPHIDServiceClientRef g_hid_cpu_services[MP_MAX_HID_CPU_SERVICES];
+static int g_hid_cpu_count = 0;
+static MPHIDServiceClientRef g_hid_bat_services[MP_MAX_HID_BAT_SERVICES];
+static int g_hid_bat_count = 0;
+static int g_hid_initialized = 0;
 
 typedef struct {
     char key[5];
@@ -197,9 +207,14 @@ static int mp_smc_read_float_locked(const char *keyName, float *outVal) {
     return 0;
 }
 
-static void mp_read_hid_fallback(MPThermalSnapshot *snap) {
-    MPHIDEventSystemClientRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
-    if (!client) {
+static void mp_init_hid_locked(void) {
+    if (g_hid_initialized) {
+        return;
+    }
+    g_hid_initialized = 1;
+
+    g_hid_client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (!g_hid_client) {
         return;
     }
 
@@ -219,17 +234,14 @@ static void mp_read_hid_fallback(MPThermalSnapshot *snap) {
     );
 
     if (match) {
-        IOHIDEventSystemClientSetMatching(client, match);
+        IOHIDEventSystemClientSetMatching(g_hid_client, match);
+        CFRelease(match);
     }
+    if (pNum) CFRelease(pNum);
+    if (uNum) CFRelease(uNum);
 
-    CFArrayRef services = IOHIDEventSystemClientCopyServices(client);
+    CFArrayRef services = IOHIDEventSystemClientCopyServices(g_hid_client);
     if (services) {
-        float cpuSum = 0.0f;
-        float cpuPeak = 0.0f;
-        int cpuCount = 0;
-        float batSum = 0.0f;
-        int batCount = 0;
-
         CFIndex n = CFArrayGetCount(services);
         for (CFIndex i = 0; i < n; i++) {
             MPHIDServiceClientRef s = (MPHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
@@ -241,57 +253,83 @@ static void mp_read_hid_fallback(MPThermalSnapshot *snap) {
             if (prodObj) {
                 CFRelease(prodObj);
             }
-
             if (prod[0] == '\0') {
                 continue;
             }
 
-            int isCpu = (strstr(prod, "tdie") != NULL);
-            int isBat = (strstr(prod, "battery") != NULL);
-            if (!isCpu && !isBat) {
-                continue;
+            if (strstr(prod, "tdie") != NULL && g_hid_cpu_count < MP_MAX_HID_CPU_SERVICES) {
+                CFRetain((CFTypeRef)s);
+                g_hid_cpu_services[g_hid_cpu_count++] = s;
+            } else if (strstr(prod, "battery") != NULL && g_hid_bat_count < MP_MAX_HID_BAT_SERVICES) {
+                CFRetain((CFTypeRef)s);
+                g_hid_bat_services[g_hid_bat_count++] = s;
             }
+        }
+        CFRelease(services);
+    }
 
-            MPHIDEventRef ev = IOHIDServiceClientCopyEvent(s, 15, 0, 0);
+    if (g_hid_cpu_count == 0 && g_hid_bat_count == 0) {
+        CFRelease((CFTypeRef)g_hid_client);
+        g_hid_client = NULL;
+    }
+}
+
+static void mp_read_hid_fallback_locked(MPThermalSnapshot *snap) {
+    mp_init_hid_locked();
+    if (!g_hid_client) {
+        return;
+    }
+
+    if (!snap->hasCpuTemp && g_hid_cpu_count > 0) {
+        float cpuSum = 0.0f;
+        float cpuPeak = 0.0f;
+        int cpuCount = 0;
+        for (int i = 0; i < g_hid_cpu_count; i++) {
+            MPHIDEventRef ev = IOHIDServiceClientCopyEvent(g_hid_cpu_services[i], 15, 0, 0);
             if (!ev) {
                 continue;
             }
             float val = (float)IOHIDEventGetFloatValue(ev, 15 << 16);
-            CFRelease(ev);
-
+            CFRelease((CFTypeRef)ev);
             if (!mp_valid_temp(val)) {
                 continue;
             }
-            if (isCpu) {
-                cpuSum += val;
-                if (val > cpuPeak) {
-                    cpuPeak = val;
-                }
-                cpuCount++;
-            } else if (isBat) {
-                batSum += val;
-                batCount++;
+            cpuSum += val;
+            if (val > cpuPeak) {
+                cpuPeak = val;
             }
+            cpuCount++;
         }
-
-        if (!snap->hasCpuTemp && cpuCount > 0) {
+        if (cpuCount > 0) {
             snap->cpuTempC = cpuSum / (float)cpuCount;
             snap->cpuPeakTempC = cpuPeak;
             snap->hasCpuTemp = 1;
             snap->usedHidFallback = 1;
         }
-        if (!snap->hasBatteryTemp && batCount > 0) {
+    }
+
+    if (!snap->hasBatteryTemp && g_hid_bat_count > 0) {
+        float batSum = 0.0f;
+        int batCount = 0;
+        for (int i = 0; i < g_hid_bat_count; i++) {
+            MPHIDEventRef ev = IOHIDServiceClientCopyEvent(g_hid_bat_services[i], 15, 0, 0);
+            if (!ev) {
+                continue;
+            }
+            float val = (float)IOHIDEventGetFloatValue(ev, 15 << 16);
+            CFRelease((CFTypeRef)ev);
+            if (!mp_valid_temp(val)) {
+                continue;
+            }
+            batSum += val;
+            batCount++;
+        }
+        if (batCount > 0) {
             snap->batteryTempC = batSum / (float)batCount;
             snap->hasBatteryTemp = 1;
             snap->usedHidFallback = 1;
         }
-        CFRelease(services);
     }
-
-    if (match) CFRelease(match);
-    if (pNum) CFRelease(pNum);
-    if (uNum) CFRelease(uNum);
-    CFRelease(client);
 }
 
 void mp_sensors_init(void) {
@@ -377,11 +415,10 @@ MPThermalSnapshot mp_sensors_read(void) {
             snap.hasBatteryTemp = 1;
         }
     }
-    pthread_mutex_unlock(&g_smc_lock);
-
     if (!snap.hasCpuTemp || !snap.hasBatteryTemp) {
-        mp_read_hid_fallback(&snap);
+        mp_read_hid_fallback_locked(&snap);
     }
+    pthread_mutex_unlock(&g_smc_lock);
 
     return snap;
 }
@@ -394,5 +431,28 @@ void mp_sensors_close(void) {
     }
     g_smc_attempted = 0;
     g_smc_cache_count = 0;
+
+    for (int i = 0; i < g_hid_cpu_count; i++) {
+        if (g_hid_cpu_services[i]) {
+            CFRelease((CFTypeRef)g_hid_cpu_services[i]);
+            g_hid_cpu_services[i] = NULL;
+        }
+    }
+    g_hid_cpu_count = 0;
+
+    for (int i = 0; i < g_hid_bat_count; i++) {
+        if (g_hid_bat_services[i]) {
+            CFRelease((CFTypeRef)g_hid_bat_services[i]);
+            g_hid_bat_services[i] = NULL;
+        }
+    }
+    g_hid_bat_count = 0;
+
+    if (g_hid_client) {
+        CFRelease((CFTypeRef)g_hid_client);
+        g_hid_client = NULL;
+    }
+    g_hid_initialized = 0;
+
     pthread_mutex_unlock(&g_smc_lock);
 }

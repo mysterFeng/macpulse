@@ -62,6 +62,14 @@ final class PulseStore: ObservableObject {
         static let enableNotify = "macpulse.enableNotifications"
     }
 
+    private var latestSystem: SystemSnapshot = .empty
+    private var latestCPUHistory: [Double] = []
+    private var latestMemoryHistory: [Double] = []
+    private var latestAllProcesses: [ProcessRecord] = []
+    private var latestAnomalies: [AnomalyGroup] = []
+    private var latestAlertLevel: AlertLevel = .normal
+    private var latestLastUpdated: Date?
+
     private let metricsCollector = SystemMetricsCollector()
     private let processScanner = ProcessScanner()
     private let launchAgent = LaunchAgentManager()
@@ -80,15 +88,15 @@ final class PulseStore: ObservableObject {
     private var isProcessScanInFlight = false
 
     var anomalyCount: Int {
-        anomalies.reduce(0) { $0 + $1.count }
+        latestAnomalies.reduce(0) { $0 + $1.count }
     }
 
     var totalAnomalyCPU: Double {
-        anomalies.reduce(0) { $0 + $1.totalCPUPct }
+        latestAnomalies.reduce(0) { $0 + $1.totalCPUPct }
     }
 
     var totalAnomalyRSSBytes: UInt64 {
-        anomalies.reduce(0) { $0 + $1.totalRSSBytes }
+        latestAnomalies.reduce(0) { $0 + $1.totalRSSBytes }
     }
 
     init() {
@@ -115,14 +123,28 @@ final class PulseStore: ObservableObject {
     func setPopoverOpen(_ open: Bool) {
         guard isPopoverOpen != open else { return }
         isPopoverOpen = open
-        if !open {
+        if open {
+            syncPublishedFromLatest()
+            restartTimer()
+            sampleSystem(forceProcessScan: true)
+        } else {
             confirmingKillPID = nil
             confirmResetTask?.cancel()
+            restartTimer()
         }
-        restartTimer()
-        if open {
-            sampleSystem(forceProcessScan: true)
+    }
+
+    private func syncPublishedFromLatest() {
+        system = latestSystem
+        cpuHistory = latestCPUHistory
+        memoryHistory = latestMemoryHistory
+        allProcesses = latestAllProcesses
+        anomalies = latestAnomalies
+        if alertLevel != latestAlertLevel {
+            alertLevel = latestAlertLevel
         }
+        lastUpdated = latestLastUpdated
+        updateTopProcesses()
     }
 
     func manualRefresh() {
@@ -164,7 +186,7 @@ final class PulseStore: ObservableObject {
     }
 
     func cleanAllAnomalies() {
-        let targets = anomalies.flatMap(\.items)
+        let targets = latestAnomalies.flatMap(\.items)
         guard !targets.isEmpty else { return }
         executeClean(targets: targets)
     }
@@ -188,7 +210,7 @@ final class PulseStore: ObservableObject {
     private func executeClean(targets: [ProcessRecord]) {
         guard !isCleaning else { return }
         isCleaning = true
-        let snapshotProcs = allProcesses
+        let snapshotProcs = latestAllProcesses
 
         sampleQueue.async { [weak self] in
             let outcome = ProcessCleaner.terminate(targets: targets, allProcesses: snapshotProcs)
@@ -199,10 +221,14 @@ final class PulseStore: ObservableObject {
                 guard let self else { return }
                 self.isCleaning = false
                 self.lastCleanOutcome = outcome
-                self.allProcesses = updatedProcs
-                self.anomalies = updatedAnomalies
+                self.latestAllProcesses = updatedProcs
+                self.latestAnomalies = updatedAnomalies
                 self.lastProcessScanTime = Date()
-                self.updateTopProcesses()
+                if self.isPopoverOpen {
+                    self.allProcesses = updatedProcs
+                    self.anomalies = updatedAnomalies
+                    self.updateTopProcesses()
+                }
                 self.recomputeAlertLevel()
 
                 self.outcomeClearTask?.cancel()
@@ -229,7 +255,7 @@ final class PulseStore: ObservableObject {
                 store.sampleSystem(forceProcessScan: false)
             }
         }
-        newTimer.tolerance = isPopoverOpen ? 0.2 : 0.4
+        newTimer.tolerance = isPopoverOpen ? 0.2 : 0.6
         RunLoop.main.add(newTimer, forMode: .common)
         timer = newTimer
     }
@@ -239,7 +265,7 @@ final class PulseStore: ObservableObject {
         isSystemTickInFlight = true
         let tick = systemTickCounter
         systemTickCounter &+= 1
-        let needThermal = forceProcessScan || isPopoverOpen || showTempInMenuBar || showFanInMenuBar || (tick % 3 == 0)
+        let needThermal = forceProcessScan || isPopoverOpen || showTempInMenuBar || showFanInMenuBar || (tick % 5 == 0)
 
         sampleQueue.async { [weak self] in
             guard let self else { return }
@@ -247,9 +273,15 @@ final class PulseStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSystemTickInFlight = false
-                self.system = snap
-                self.lastUpdated = snap.timestamp
+                self.latestSystem = snap
+                self.latestLastUpdated = snap.timestamp
                 self.appendHistory(cpu: snap.cpu.totalPct, mem: snap.memory.usedPct)
+                if self.isPopoverOpen {
+                    self.system = snap
+                    self.lastUpdated = snap.timestamp
+                    self.cpuHistory = self.latestCPUHistory
+                    self.memoryHistory = self.latestMemoryHistory
+                }
 
                 if snap.cpu.totalPct >= 60.0 {
                     self.consecutiveHighCPU += 1
@@ -295,10 +327,14 @@ final class PulseStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isProcessScanInFlight = false
-                self.allProcesses = procs
-                self.anomalies = groups
+                self.latestAllProcesses = procs
+                self.latestAnomalies = groups
                 self.lastProcessScanTime = Date()
-                self.updateTopProcesses()
+                if self.isPopoverOpen {
+                    self.allProcesses = procs
+                    self.anomalies = groups
+                    self.updateTopProcesses()
+                }
                 self.recomputeAlertLevel()
                 self.maybeSendNotification()
             }
@@ -306,13 +342,13 @@ final class PulseStore: ObservableObject {
     }
 
     private func appendHistory(cpu: Double, mem: Double) {
-        cpuHistory.append(cpu)
-        if cpuHistory.count > historyCapacity {
-            cpuHistory.removeFirst(cpuHistory.count - historyCapacity)
+        latestCPUHistory.append(cpu)
+        if latestCPUHistory.count > historyCapacity {
+            latestCPUHistory.removeFirst(latestCPUHistory.count - historyCapacity)
         }
-        memoryHistory.append(mem)
-        if memoryHistory.count > historyCapacity {
-            memoryHistory.removeFirst(memoryHistory.count - historyCapacity)
+        latestMemoryHistory.append(mem)
+        if latestMemoryHistory.count > historyCapacity {
+            latestMemoryHistory.removeFirst(latestMemoryHistory.count - historyCapacity)
         }
     }
 
@@ -320,14 +356,14 @@ final class PulseStore: ObservableObject {
         let sorted: [ProcessRecord]
         switch sortMode {
         case .cpu:
-            sorted = allProcesses.sorted { lhs, rhs in
+            sorted = latestAllProcesses.sorted { lhs, rhs in
                 if abs(lhs.cpuPct - rhs.cpuPct) > 0.05 {
                     return lhs.cpuPct > rhs.cpuPct
                 }
                 return lhs.rssBytes > rhs.rssBytes
             }
         case .memory:
-            sorted = allProcesses.sorted { lhs, rhs in
+            sorted = latestAllProcesses.sorted { lhs, rhs in
                 if lhs.rssBytes != rhs.rssBytes {
                     return lhs.rssBytes > rhs.rssBytes
                 }
@@ -338,43 +374,44 @@ final class PulseStore: ObservableObject {
     }
 
     private func recomputeAlertLevel() {
-        let cpuTemp = system.thermal.cpuPeakTempC ?? system.thermal.cpuTempC ?? 0
-        let maxRPM = system.thermal.maxFanRPM
-        let diskAvailGB = system.disk.availableGB
-        let diskLow = system.disk.totalBytes > 0 && diskAvailGB < 20.0
+        let cpuTemp = latestSystem.thermal.cpuPeakTempC ?? latestSystem.thermal.cpuTempC ?? 0
+        let maxRPM = latestSystem.thermal.maxFanRPM
+        let diskAvailGB = latestSystem.disk.availableGB
+        let diskLow = latestSystem.disk.totalBytes > 0 && diskAvailGB < 20.0
 
         let nextAlert: AlertLevel
         if anomalyCount > 0 ||
             consecutiveCriticalCPU >= 3 ||
             cpuTemp >= 90.0 ||
-            system.thermal.thermalLevel >= .serious ||
-            system.memory.pressure == .critical {
+            latestSystem.thermal.thermalLevel >= .serious ||
+            latestSystem.memory.pressure == .critical {
             nextAlert = .critical
         } else if consecutiveHighCPU >= 2 ||
-            system.memory.usedPct >= 85.0 ||
+            latestSystem.memory.usedPct >= 85.0 ||
             cpuTemp >= 78.0 ||
             maxRPM >= 4500.0 ||
             diskLow ||
-            system.memory.pressure == .warning {
+            latestSystem.memory.pressure == .warning {
             nextAlert = .warning
         } else {
             nextAlert = .normal
         }
-        if alertLevel != nextAlert {
+        latestAlertLevel = nextAlert
+        if isPopoverOpen && alertLevel != nextAlert {
             alertLevel = nextAlert
         }
         updateMenuBarState()
     }
 
     private func updateMenuBarState() {
-        let cpu = Int(system.cpu.totalPct.rounded())
-        let mem = Int(system.memory.usedPct.rounded())
+        let cpu = Int(latestSystem.cpu.totalPct.rounded())
+        let mem = Int(latestSystem.memory.usedPct.rounded())
         var parts = ["CPU \(cpu)%", "MEM \(mem)%"]
 
-        if showTempInMenuBar, let temp = system.thermal.cpuPeakTempC ?? system.thermal.cpuTempC {
+        if showTempInMenuBar, let temp = latestSystem.thermal.cpuPeakTempC ?? latestSystem.thermal.cpuTempC {
             parts.append("\(Int(temp.rounded()))°C")
         }
-        if showFanInMenuBar, let fan = system.thermal.primaryFan, !fan.isStopped {
+        if showFanInMenuBar, let fan = latestSystem.thermal.primaryFan, !fan.isStopped {
             parts.append(PulseFormat.compactRPM(fan.rpm))
         }
         var text = parts.joined(separator: " · ")
@@ -384,8 +421,8 @@ final class PulseStore: ObservableObject {
         if menuBar.statusText != text {
             menuBar.statusText = text
         }
-        if menuBar.alertLevel != alertLevel {
-            menuBar.alertLevel = alertLevel
+        if menuBar.alertLevel != latestAlertLevel {
+            menuBar.alertLevel = latestAlertLevel
         }
     }
 
@@ -406,7 +443,7 @@ final class PulseStore: ObservableObject {
 
         let content = UNMutableNotificationContent()
         content.title = "MacPulse 检测到 \(anomalyCount) 个异常进程"
-        let groupNames = anomalies.map(\.kind.title).joined(separator: "、")
+        let groupNames = latestAnomalies.map(\.kind.title).joined(separator: "、")
         content.body = "\(groupNames)（合计 CPU \(String(format: "%.0f%%", totalAnomalyCPU))），点击菜单栏图标可一键安全清理。"
         content.sound = .default
 
